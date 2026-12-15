@@ -336,9 +336,10 @@ impl RenderEnv {
             .then(|| view.upgrade())
             .flatten()
             .map(|entity| {
+                let video = self.app.read(cx).inline_video.clone();
                 entity
                     .read(cx)
-                    .file_actions(&message.key, &message.files, view.clone())
+                    .file_actions(&message.key, &message.files, view.clone(), video)
             });
         let open_image = (is_real
             && !message.deleted

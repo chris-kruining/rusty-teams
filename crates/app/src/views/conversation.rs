@@ -75,7 +75,7 @@ use super::text_viewer::open_text_viewer;
 use super::toolbar_placement::{TimelineBounds, record_bounds};
 use super::widgets::{icon, symbol};
 use crate::agents::{AgentRun, StartRequest};
-use crate::app_state::{AppEvent, AppState, Selection, selection_title};
+use crate::app_state::{AppEvent, AppState, Selection, WebViewProfile, selection_title};
 use crate::backend::Engine;
 use crate::card_state::CardScope;
 use crate::channel_files::DownloadSource;
@@ -530,6 +530,7 @@ impl ConversationView {
         message_key: &str,
         files: &[FileCard],
         view: WeakEntity<Self>,
+        video: Option<WebViewProfile>,
     ) -> FileActions {
         let conversation_id = self.conversation_id().unwrap_or_default();
         let (key, cards) = (message_key.to_owned(), files.to_vec());
@@ -560,6 +561,7 @@ impl ConversationView {
                     })
                     .unwrap_or(false)
             }),
+            video,
         }
     }
 
