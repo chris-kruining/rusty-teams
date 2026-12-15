@@ -960,9 +960,7 @@ async fn refresh_loop(
                 if let Some((tenant, _)) = &open_guest
                     && account_removed(&error)
                 {
-                    log.record(format!(
-                        "orgs: the guest org removed the account: {error}"
-                    ));
+                    log.record(format!("orgs: the guest org removed the account: {error}"));
                     let _ = events.send(BackendEvent::OrgGone(tenant.clone()));
                     // No more refreshes: the org stays open only until its call is done. The other
                     // loops of this org (live updates, the call's events) run on until it closes.
