@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use app_base::account_context::{AccountContext, TeamsContext};
+use app_base::diagnostics::SessionDiagnostics;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use store::account::Account;
@@ -61,6 +62,7 @@ struct Host {
     /// Guest tenant the shared tab is (or will be) on after a guest sign-in. Survives hide so a later
     /// MFA page in headless does not open the plain home sign-in window.
     guest_session_tenant: Mutex<Option<String>>,
+    log: SessionDiagnostics,
 }
 
 fn describe_browser_error(error: &browser::BrowserError) -> String {
@@ -113,9 +115,22 @@ impl BrowserHost {
         ui_events: mpsc::UnboundedSender<BackendEvent>,
         stale_guest_logins: Vec<String>,
         in_guest_org: bool,
+        log: SessionDiagnostics,
     ) -> BrowserHost {
-        let typed_email = TypedEmail::new(AccountContext::path(&account), context, in_guest_org);
-        BrowserHost::with_typed_email(account, context, ui_events, stale_guest_logins, typed_email)
+        let typed_email = TypedEmail::new(
+            AccountContext::path(&account),
+            context,
+            in_guest_org,
+            log.clone(),
+        );
+        BrowserHost::with_typed_email(
+            account,
+            context,
+            ui_events,
+            stale_guest_logins,
+            typed_email,
+            log,
+        )
     }
 
     fn with_typed_email(
@@ -124,6 +139,7 @@ impl BrowserHost {
         ui_events: mpsc::UnboundedSender<BackendEvent>,
         stale_guest_logins: Vec<String>,
         typed_email: TypedEmail,
+        log: SessionDiagnostics,
     ) -> BrowserHost {
         BrowserHost(Arc::new(Host {
             account,
@@ -140,6 +156,7 @@ impl BrowserHost {
             guest_sign_in_tries: AtomicU8::new(0),
             guest_sign_in_tenant: Mutex::new(None),
             guest_session_tenant: Mutex::new(None),
+            log,
         }))
     }
 
@@ -157,7 +174,9 @@ impl BrowserHost {
                 .close_tenant_login_tabs(&host.0.stale_guest_logins)
                 .await;
             if closed > 0 {
-                log::info!("closed {closed} stale guest org sign-in page(s)");
+                host.0.log.record_debug(format!(
+                    "info teams: closed {closed} stale guest org sign-in page(s)"
+                ));
             }
         });
     }
@@ -250,13 +269,15 @@ impl BrowserHost {
         self.publish_sign_in(BrowserSignInState::Opening);
         let host = self.clone();
         app_base::runtime::handle().spawn(async move {
-            match open_login_window(&browser).await {
+            match open_login_window(&host.0.log, &browser).await {
                 Ok(()) => {
                     host.set_login_launch(LoginLaunch::Shown);
                     host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
                 }
                 Err(error) => {
-                    log::warn!("browser login window failed: {error}");
+                    host.0
+                        .log
+                        .record_debug(format!("warn teams: browser login window failed: {error}"));
                     // Counts as shown: each LoginRequired would otherwise stop the hidden browser
                     // that was just brought back and fail again. The banner's sign-in action still
                     // retries.
@@ -322,7 +343,9 @@ impl BrowserHost {
                     host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
                 }
                 Err(error) => {
-                    log::warn!("guest org sign-in window failed: {error}");
+                    host.0.log.record_debug(format!(
+                        "warn teams: guest org sign-in window failed: {error}"
+                    ));
                     host.set_guest_sign_in_tenant(None);
                     host.set_guest_sign_in_since(None);
                     host.set_login_launch(LoginLaunch::Idle);
@@ -435,7 +458,9 @@ impl BrowserHost {
                 {
                     *slot = Some(std::time::Instant::now());
                 }
-                log::info!("Teams sign-in finished: moving Chrome to the background");
+                self.0.log.record_debug(format!(
+                    "info teams: Teams sign-in finished: moving Chrome to the background"
+                ));
                 self.publish_sign_in(BrowserSignInState::Finishing);
                 let hidden = if let Some(realm) = guest.as_deref() {
                     browser.headless_on_tenant(realm).await
@@ -443,7 +468,9 @@ impl BrowserHost {
                     browser.headless().await
                 };
                 if let Err(error) = hidden {
-                    log::error!("Failed to switch Chrome to headless: {error}");
+                    self.0.log.record_debug(format!(
+                        "error teams: Failed to switch Chrome to headless: {error}"
+                    ));
                     self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
                         &error,
                     )));
@@ -475,7 +502,9 @@ impl BrowserHost {
                 }
             }
             Err(error) => {
-                log::warn!("Could not detect Chrome/Chromium on system: {error}");
+                self.0.log.record_debug(format!(
+                    "warn teams: Could not detect Chrome/Chromium on system: {error}"
+                ));
                 self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
                 return Arc::new(session::CdpTransport::new(&endpoint(candidates[0])));
             }
@@ -524,7 +553,7 @@ impl BrowserHost {
                     ));
                 }
                 Err(error) => {
-                    log::warn!("browser launch failed: {error}");
+                    host.0.log.record_debug(format!("warn teams: browser launch failed: {error}"));
                     host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
                 }
             }
@@ -551,22 +580,22 @@ impl BrowserHost {
                         // After a guest sign-in the shared tab stays on that tenant. Opening the plain
                         // home window here would show the home org and hide again (the original trap).
                         if let Some(tenant) = host.guest_session_tenant() {
-                            log::info!(
-                                "Teams sign-in required in guest tenant {tenant}: opening that org's window"
-                            );
+                            host.0.log.record_debug(format!(
+                                "info teams: Teams sign-in required in guest tenant {tenant}: opening that org's window"
+                            ));
                             if !host.request_guest_sign_in(&tenant) {
-                                log::info!(
-                                    "guest org sign-in already used up; not opening the home window"
-                                );
+                                host.0.log.record_debug(format!(
+                                    "info teams: guest org sign-in already used up; not opening the home window"
+                                ));
                             }
                             continue;
                         }
-                        log::info!("Teams sign-in required: opening browser window");
+                        host.0.log.record_debug(format!("info teams: Teams sign-in required: opening browser window"));
                         host.publish_sign_in(BrowserSignInState::Opening);
                         match supervisor_browser.login_window().await {
                             Ok(()) => host.publish_sign_in(BrowserSignInState::AwaitingSignIn),
                             Err(error) => {
-                                log::error!("Failed to open login window: {error}");
+                                host.0.log.record_debug(format!("error teams: Failed to open login window: {error}"));
                                 host.publish_sign_in(BrowserSignInState::Failed(
                                     describe_browser_error(&error),
                                 ));
@@ -574,22 +603,22 @@ impl BrowserHost {
                         }
                     }
                     browser::BrowserEvent::Hung => {
-                        log::warn!("Chrome renderer hung, watchdog restarting");
+                        host.0.log.record_debug(format!("warn teams: Chrome renderer hung, watchdog restarting"));
                     }
                     browser::BrowserEvent::Died => {
-                        log::info!(
-                            "Chrome process closed, watchdog will restart headless if needed"
-                        );
+                        host.0.log.record_debug(format!(
+                            "info teams: Chrome process closed, watchdog will restart headless if needed"
+                        ));
                     }
                     browser::BrowserEvent::Started | browser::BrowserEvent::Restarted => {
                         if supervisor_browser.port_taken().await {
                             let error =
                                 browser::BrowserError::PortTaken(supervisor_browser.config().port);
-                            log::warn!("{error}: not using it");
+                            host.0.log.record_debug(format!("warn teams: {error}: not using it"));
                             host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
                             continue;
                         }
-                        log::info!("Chrome browser ready on port");
+                        host.0.log.record_debug(format!("info teams: Chrome browser ready on port"));
                         host.close_stale_guest_logins(&supervisor_browser);
                         if supervisor_browser.is_visible_managed() {
                             host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
@@ -604,7 +633,13 @@ impl BrowserHost {
         if browser.bidi().is_none() && !personal {
             let host = self.clone();
             let on_guest_tenant = move || host.guest_session_tenant().is_some();
-            linux_park::spawn(park.clone(), browser.clone(), endpoint, on_guest_tenant);
+            linux_park::spawn(
+                park.clone(),
+                browser.clone(),
+                endpoint,
+                on_guest_tenant,
+                self.0.log.clone(),
+            );
         }
         Arc::new(LinuxTransport::new(
             endpoint,
@@ -658,12 +693,18 @@ fn login_hint<E>(
 struct TypedEmail {
     email: Mutex<Option<String>>,
     context_path: Option<PathBuf>,
+    log: SessionDiagnostics,
 }
 
 impl TypedEmail {
     /// Empty outside the work path's home org: nobody has checked that Teams Free passes a
     /// `login_hint` on to its sign-in, and the app enters a guest org only after it has signed in.
-    fn new(context_path: Option<PathBuf>, context: TeamsContext, in_guest_org: bool) -> TypedEmail {
+    fn new(
+        context_path: Option<PathBuf>,
+        context: TeamsContext,
+        in_guest_org: bool,
+        log: SessionDiagnostics,
+    ) -> TypedEmail {
         let context_path = context_path.filter(|_| context == TeamsContext::Work && !in_guest_org);
         let email = context_path.as_deref().and_then(|path| {
             let account_context = AccountContext::load(path);
@@ -672,6 +713,7 @@ impl TypedEmail {
         TypedEmail {
             email: Mutex::new(email),
             context_path,
+            log,
         }
     }
 
@@ -691,7 +733,9 @@ impl TypedEmail {
             && let Some(path) = self.context_path.as_deref()
             && let Err(error) = forget_in_file(path)
         {
-            log::warn!("Could not forget the email typed at the first start: {error}");
+            self.log.record_debug(format!(
+                "warn teams: Could not forget the email typed at the first start: {error}"
+            ));
         }
     }
 }
@@ -732,23 +776,26 @@ fn unix_millis() -> u64 {
 /// the old one is killed. When that fails too, the hidden browser starts again: without it the
 /// app has no Teams tab at all and waits minutes for the next sign-in prompt, while the
 /// banner's sign-in action can still open the window.
-async fn open_login_window(browser: &browser::Browser) -> Result<(), browser::BrowserError> {
+async fn open_login_window(
+    log: &SessionDiagnostics,
+    browser: &browser::Browser,
+) -> Result<(), browser::BrowserError> {
     let Err(first) = browser.login_window().await else {
         return Ok(());
     };
-    app_base::diagnostics::record(format!(
+    log.record(format!(
         "browser_sign_in: window did not open ({first}), trying again"
     ));
     let _ = browser.stop_or_kill().await;
     let Err(second) = browser.login_window().await else {
         return Ok(());
     };
-    app_base::diagnostics::record(format!(
+    log.record(format!(
         "browser_sign_in: window did not open again ({second}), back to the hidden browser"
     ));
     let _ = browser.stop_or_kill().await;
     if let Err(error) = browser.headless().await {
-        app_base::diagnostics::record(format!(
+        log.record(format!(
             "browser_sign_in: hidden browser did not start: {error}"
         ));
     }
@@ -1053,7 +1100,12 @@ mod tests {
         let context_path = folder.path().join("account-context.json");
         typed_context().save(&context_path).unwrap();
         let typed_email = |context, in_guest_org| {
-            TypedEmail::new(Some(context_path.clone()), context, in_guest_org)
+            TypedEmail::new(
+                Some(context_path.clone()),
+                context,
+                in_guest_org,
+                SessionDiagnostics::default(),
+            )
         };
         let work = typed_email(TeamsContext::Work, false);
 
@@ -1070,7 +1122,15 @@ mod tests {
         assert_eq!(hint(&[], &typed_email(TeamsContext::Work, true)), None);
         assert_eq!(hint(&[], &typed_email(TeamsContext::Personal, false)), None);
         assert_eq!(
-            hint(&[], &TypedEmail::new(None, TeamsContext::Work, false)),
+            hint(
+                &[],
+                &TypedEmail::new(
+                    None,
+                    TeamsContext::Work,
+                    false,
+                    SessionDiagnostics::default()
+                )
+            ),
             None
         );
     }
@@ -1080,7 +1140,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let context_path = folder.path().join("account-context.json");
         typed_context().save(&context_path).unwrap();
-        let typed_email = TypedEmail::new(Some(context_path), TeamsContext::Work, false);
+        let typed_email = TypedEmail::new(
+            Some(context_path),
+            TeamsContext::Work,
+            false,
+            SessionDiagnostics::default(),
+        );
 
         let unreadable = |_: &str| Err::<Option<String>, ()>(());
         assert_eq!(login_hint(&unreadable, &typed_email), None);
@@ -1097,7 +1162,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let context_path = folder.path().join("account-context.json");
         typed_context().save(&context_path).unwrap();
-        let typed_email = || TypedEmail::new(Some(context_path.clone()), TeamsContext::Work, false);
+        let typed_email = || {
+            TypedEmail::new(
+                Some(context_path.clone()),
+                TeamsContext::Work,
+                false,
+                SessionDiagnostics::default(),
+            )
+        };
 
         let unwritable = typed_email();
         unwritable.forget_with(|_| Err(std::io::Error::other("read-only")));
@@ -1126,7 +1198,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let context_path = folder.path().join("account-context.json");
         typed_context().save(&context_path).unwrap();
-        let typed_email = TypedEmail::new(Some(context_path.clone()), TeamsContext::Work, false);
+        let typed_email = TypedEmail::new(
+            Some(context_path.clone()),
+            TeamsContext::Work,
+            false,
+            SessionDiagnostics::default(),
+        );
         let (ui_events, _ui_events) = mpsc::unbounded_channel();
         let host = BrowserHost::with_typed_email(
             Account::default(),
@@ -1134,6 +1211,7 @@ mod tests {
             ui_events,
             Vec::new(),
             typed_email,
+            SessionDiagnostics::default(),
         );
         assert_eq!(
             host.0.typed_email.get().as_deref(),
@@ -1152,7 +1230,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let context_path = folder.path().join("account-context.json");
         typed_context().save(&context_path).unwrap();
-        let typed_email = TypedEmail::new(Some(context_path.clone()), TeamsContext::Work, false);
+        let typed_email = TypedEmail::new(
+            Some(context_path.clone()),
+            TeamsContext::Work,
+            false,
+            SessionDiagnostics::default(),
+        );
         let mut tracker = HideAfterLogin::default();
         let login = status(
             browser::Mode::Visible,

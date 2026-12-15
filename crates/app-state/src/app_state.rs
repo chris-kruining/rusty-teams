@@ -169,6 +169,8 @@ pub struct AppState {
     pub task_dialog_host: Option<Arc<webview::WebViewTransport>>,
     /// Where the inline video player of this account keeps its WebView2 data; Windows only.
     pub inline_video: Option<WebViewProfile>,
+    /// Where this account's log, call reports and call dumps go.
+    pub diagnostics: app_base::diagnostics::SessionDiagnostics,
     /// One relaunch per session: the sync and realtime loops can both ask for one before
     /// `cx.quit()` runs, and two children would race for the same WebView2 profile.
     relaunching: bool,
@@ -436,6 +438,7 @@ impl AppState {
             #[cfg(windows)]
             task_dialog_host: None,
             inline_video: None,
+            diagnostics: Default::default(),
             relaunching: false,
             store,
             engine: None,
@@ -679,9 +682,10 @@ impl AppState {
         if !engine.has_older_chats() || engine.is_loading_older_chats() {
             return;
         }
+        let log = self.diagnostics.clone();
         drop(crate::runtime::spawn(async move {
             if let Err(error) = engine.load_older_chats().await {
-                crate::diagnostics::record(format!("sync: older chats not loaded: {error}"));
+                log.record(format!("sync: older chats not loaded: {error}"));
             }
         }));
     }
@@ -922,6 +926,7 @@ impl AppState {
             changed = true;
             let store = self.store.clone();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let log = self.diagnostics.clone();
             app_base::runtime::handle().spawn(async move {
                 for key in keys {
                     let result = if let Some(url) = key.strip_prefix("chat-picture:") {
@@ -951,8 +956,10 @@ impl AppState {
                             });
                         }
                         Err(error) => {
-                            log::warn!("personal avatar failed: {error}");
-                            crate::diagnostics::record(format!("personal avatar: {error}"));
+                            log.record_debug(format!(
+                                "warn state: personal avatar failed: {error}"
+                            ));
+                            log.record(format!("personal avatar: {error}"));
                         }
                     }
                     let _ = tx.send(key);
@@ -1081,6 +1088,7 @@ impl AppState {
                 None => {
                     let started = Instant::now();
                     let done = fetch(&engine, image.clone());
+                    let log = self.diagnostics.clone();
                     cx.spawn(async move |this, cx| {
                         let failure = match done.await {
                             Ok(Ok(())) => None,
@@ -1089,7 +1097,7 @@ impl AppState {
                         };
                         let elapsed = started.elapsed();
                         if elapsed.as_secs() >= 5 {
-                            crate::diagnostics::record(format!(
+                            log.record(format!(
                                 "images: preview fetch took {} ms, success={}",
                                 elapsed.as_millis(),
                                 failure.is_none()
@@ -1102,7 +1110,9 @@ impl AppState {
                                 .nth(1)
                                 .and_then(|rest| rest.split('/').next())
                                 .unwrap_or_default();
-                            log::warn!("image from {host} not loaded: {failure}");
+                            log.record_debug(format!(
+                                "warn state: image from {host} not loaded: {failure}"
+                            ));
                             this.update(cx, |state, cx| {
                                 state.directory.mark_image_failed(&image.url);
                                 // A failed public picture now loads in the view in another box: measure again.
@@ -1201,6 +1211,7 @@ impl AppState {
             let cache = cache.clone();
             let key = image.key().to_owned();
             let url = image.url.clone();
+            let log = self.diagnostics.clone();
             cx.spawn(async move |this, cx| {
                 let downloaded = app_base::runtime::spawn(async move {
                     download_personal_image(&session, &cache, &key).await
@@ -1209,7 +1220,7 @@ impl AppState {
                 let path = match downloaded {
                     Ok(Ok(path)) => Some(path),
                     Ok(Err(error)) => {
-                        log::warn!("personal image not loaded: {error}");
+                        log.record_debug(format!("warn state: personal image not loaded: {error}"));
                         None
                     }
                     Err(_) => None,
@@ -1364,6 +1375,7 @@ impl AppState {
         if self.personal_realtime_started {
             return;
         }
+        let log = self.diagnostics.clone();
         cx.spawn(async move |this, cx| {
             // The Trouter client is built with Tokio timers and sockets, so it has to start on
             // the network runtime. The GPUI executor only waits for the result.
@@ -1378,11 +1390,11 @@ impl AppState {
                     realtime
                 }
                 Ok(Err(error)) => {
-                    crate::diagnostics::record(format!("personal realtime: start failed: {error}"));
+                    log.record(format!("personal realtime: start failed: {error}"));
                     return;
                 }
                 Err(_) => {
-                    crate::diagnostics::record("personal realtime: start task dropped".to_owned());
+                    log.record("personal realtime: start task dropped");
                     return;
                 }
             };
@@ -1394,7 +1406,7 @@ impl AppState {
                         });
                     }
                     RealtimeEvent::Status(status) if status.kind != StatusKind::Connected => {
-                        crate::diagnostics::record(format!(
+                        log.record(format!(
                             "personal realtime: {:?} {}",
                             status.kind, status.detail
                         ));
@@ -1433,6 +1445,7 @@ impl AppState {
             // page-fetch session the personal chats use.
             self.directory.mark_presence_requested(&wanted, now);
             let ids = wanted.clone();
+            let log = self.diagnostics.clone();
             cx.spawn(async move |this, cx| {
                 let transport = chatsvc::personal::PersonalCookieTransport::new(&session);
                 let lookups = ids.clone();
@@ -1450,11 +1463,11 @@ impl AppState {
                         })
                         .collect::<Vec<_>>(),
                     Ok(Err(error)) => {
-                        crate::diagnostics::record(format!("personal presence: {error}"));
+                        log.record(format!("personal presence: {error}"));
                         Vec::new()
                     }
                     Err(_) => {
-                        crate::diagnostics::record("personal presence: task dropped".to_owned());
+                        log.record("personal presence: task dropped");
                         Vec::new()
                     }
                 };
@@ -1589,6 +1602,7 @@ impl AppState {
             };
             let conversation_id = conversation_id.to_owned();
             let pending = self.pending_receipts.clone();
+            let log = self.diagnostics.clone();
             pending
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -1610,7 +1624,7 @@ impl AppState {
                     Err(error) => {
                         // The badge already cleared locally; the receipt stays pending and is
                         // retried on the next open or when the personal session reconnects.
-                        app_base::diagnostics::record(format!("personal read horizon: {error}"));
+                        log.record(format!("personal read horizon: {error}"));
                     }
                 }
             }));
@@ -1637,6 +1651,7 @@ impl AppState {
         for (conversation_id, horizon) in pending {
             let session = session.clone();
             let pending = self.pending_receipts.clone();
+            let log = self.diagnostics.clone();
             drop(crate::runtime::spawn(async move {
                 match chatsvc::personal::read_horizon::set_read_horizon(
                     &session,
@@ -1652,9 +1667,7 @@ impl AppState {
                             .remove(&conversation_id);
                     }
                     Err(error) => {
-                        app_base::diagnostics::record(format!(
-                            "personal read horizon retry: {error}"
-                        ));
+                        log.record(format!("personal read horizon retry: {error}"));
                     }
                 }
             }));
@@ -1914,7 +1927,8 @@ impl AppState {
                 if connection == self.connection {
                     return;
                 }
-                app_base::diagnostics::record(format!("connection: {connection:?}"));
+                self.diagnostics
+                    .record(format!("connection: {connection:?}"));
                 self.connection = connection;
                 if self.connection == ConnectionState::Online {
                     // The account that signed in works: the next refusal may retry SSO off again.
@@ -1925,7 +1939,8 @@ impl AppState {
             }
             BackendEvent::BrowserSignIn(sign_in) => {
                 if sign_in != self.browser_sign_in {
-                    app_base::diagnostics::record(format!("browser_sign_in: {sign_in:?}"));
+                    self.diagnostics
+                        .record(format!("browser_sign_in: {sign_in:?}"));
                 }
                 self.browser_sign_in = sign_in;
                 self.refresh_connection_banner(cx);
@@ -2088,13 +2103,12 @@ impl AppState {
                 cx.emit(AppEvent::Status);
             }
             BackendEvent::SwitchToPersonal => {
-                app_base::diagnostics::record(
-                    "connection: switching to the personal Teams Free path",
-                );
+                self.diagnostics
+                    .record("connection: switching to the personal Teams Free path");
                 self.relaunch_once(cx, "personal path");
             }
             BackendEvent::RetryWithoutOsSso => {
-                app_base::diagnostics::record(
+                self.diagnostics.record(
                     "connection: consumer token refused, retrying without OS single sign-on",
                 );
                 self.relaunch_once(cx, "os sso refused");
@@ -2166,8 +2180,12 @@ impl AppState {
     /// «Switch account» (banner/settings action): clears the persisted context and relaunches
     /// onto the email prompt (ADR 0031), the same cold start a fresh install gets.
     pub fn switch_account(&mut self, cx: &mut Context<Self>) {
-        app_base::diagnostics::record("connection: switching account, back to the email prompt");
-        app_base::account_context::clear_and_skip_profile_detection(&self.account);
+        self.diagnostics
+            .record("connection: switching account, back to the email prompt");
+        app_base::account_context::clear_and_skip_profile_detection(
+            &self.account,
+            &self.diagnostics,
+        );
         self.relaunch_process(cx, "switch account");
     }
 
@@ -2189,9 +2207,9 @@ impl AppState {
         );
         match command.spawn() {
             Ok(_) => cx.quit(),
-            Err(error) => {
-                app_base::diagnostics::record(format!("could not relaunch for {reason}: {error}"))
-            }
+            Err(error) => self
+                .diagnostics
+                .record(format!("could not relaunch for {reason}: {error}")),
         }
     }
 }

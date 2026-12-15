@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use app_base::diagnostics::SessionDiagnostics;
 use app_base::orgs::Org;
 use chatsvc::{ChatListing, Conversations, EventKind, Realtime, RealtimeConfig, RealtimeEvent};
 use serde_json::Value;
@@ -38,6 +39,7 @@ pub struct OrgMessage {
 }
 
 pub(crate) async fn watch(
+    log: SessionDiagnostics,
     session: Session,
     org: Org,
     me: Option<String>,
@@ -45,7 +47,7 @@ pub(crate) async fn watch(
 ) {
     let me = match me {
         Some(me) => Some(me),
-        None => own_object_id(&session).await,
+        None => own_object_id(&log, &session).await,
     };
     let listing = ChatListing::new(&session);
     let conversations = Conversations::new(&session);
@@ -73,7 +75,7 @@ pub(crate) async fn watch(
                     return;
                 }
                 if let Some(tries) = failures.recovered() {
-                    crate::diagnostics::record(format!(
+                    log.record(format!(
                         "orgs: live updates for another org work again after {tries} failed tries"
                     ));
                 }
@@ -133,7 +135,7 @@ pub(crate) async fn watch(
                     return;
                 }
                 if let Some(tries) = failures.failed(refused) {
-                    crate::diagnostics::record(format!(
+                    log.record(format!(
                         "orgs: live updates for another org failed (try {tries}, next in {} s): {error}",
                         failures.wait().as_secs()
                     ));
@@ -194,11 +196,11 @@ impl Failures {
     }
 }
 
-async fn own_object_id(session: &Session) -> Option<String> {
+async fn own_object_id(log: &SessionDiagnostics, session: &Session) -> Option<String> {
     match graph::Graph::new(session.clone()).me().await {
         Ok(user) => Some(user.id.to_ascii_lowercase()),
         Err(error) => {
-            crate::diagnostics::record(format!("orgs: own id in another org not read: {error}"));
+            log.record(format!("orgs: own id in another org not read: {error}"));
             None
         }
     }

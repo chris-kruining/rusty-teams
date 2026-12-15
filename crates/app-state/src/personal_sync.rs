@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use app_base::diagnostics::SessionDiagnostics;
 use chatsvc::personal::{
     PersonalCookieTransport, conversations_page_url, fetch_conversations_page, fetch_messages,
     fetch_thread, fetch_updates, sync_token_from_updates,
@@ -52,6 +53,7 @@ pub(crate) fn my_display_name(store: &Store) -> String {
 }
 
 pub async fn supervise_personal(
+    log: SessionDiagnostics,
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
     events: EventSender,
@@ -72,13 +74,13 @@ pub async fn supervise_personal(
     let _ = events.send(BackendEvent::PersonalSession(session.clone()));
     let mut cache = SyncCache::default();
     loop {
-        match sync_once(&session, &store, &events, &mut cache).await {
+        match sync_once(&log, &session, &store, &events, &mut cache).await {
             Ok(()) => {
                 let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
                 let _ = events.send(BackendEvent::Synced(Utc::now()));
             }
             Err(error) => {
-                crate::diagnostics::record(format!("personal sync: {error}"));
+                log.record(format!("personal sync: {error}"));
                 let _ = events.send(BackendEvent::Connection(ConnectionState::Failed(
                     error.to_string().chars().take(120).collect(),
                 )));
@@ -89,6 +91,7 @@ pub async fn supervise_personal(
 }
 
 async fn sync_once(
+    log: &SessionDiagnostics,
     session: &Session,
     store: &Store,
     events: &EventSender,
@@ -100,7 +103,9 @@ async fn sync_once(
         Ok(updates) => Ok(updates),
         Err(error) if token.is_some() => {
             // A stale token must not wedge the feed; fall back to the initial sync once.
-            log::warn!("personal CSA sync token was rejected: {error}");
+            log.record_debug(format!(
+                "warn state: personal CSA sync token was rejected: {error}"
+            ));
             let _ = store.set_meta(META_CSA_SYNC_TOKEN, "0");
             fetch_updates(&transport, None).await
         }
@@ -130,14 +135,16 @@ async fn sync_once(
             (Some(updates), conversations)
         }
         (Err(csa_error), Ok(conversations)) => {
-            log::warn!("personal CSA updates failed, continuing with chatsvc: {csa_error}");
+            log.record_debug(format!(
+                "warn state: personal CSA updates failed, continuing with chatsvc: {csa_error}"
+            ));
             cache.full_conversations_synced = true;
             (None, conversations)
         }
         (Ok(updates), Err(chatsvc_error)) => {
-            log::warn!(
-                "personal chatsvc conversations failed, continuing with CSA: {chatsvc_error}"
-            );
+            log.record_debug(format!(
+                "warn state: personal chatsvc conversations failed, continuing with CSA: {chatsvc_error}"
+            ));
             (Some(updates), Vec::new())
         }
         (Err(csa_error), Err(_)) => return Err(csa_error),
@@ -158,6 +165,7 @@ async fn sync_once(
         .map(|chat| chat.id.clone())
         .collect();
     let chatsvc_chats = map_chatsvc_conversations(
+        log,
         &transport,
         store,
         &conversations,
@@ -186,7 +194,7 @@ async fn sync_once(
         let _ = events.send(BackendEvent::Core(CoreEvent::SidebarChanged));
     }
 
-    let fetched = fetch_changed_messages(&transport, store, events, &chats, &refresh).await;
+    let fetched = fetch_changed_messages(log, &transport, store, events, &chats, &refresh).await;
     // Names only arrive with messages, so a pass that fetched nothing has nothing to retitle.
     if fetched > 0 && enrich_titles_from_messages(store, &my_user_id) {
         let _ = events.send(BackendEvent::Core(CoreEvent::SidebarChanged));
@@ -249,6 +257,7 @@ fn map_csa_chats(
 /// `threads/{id}` rosters when a `19:…` thread is new or its `rosterVersion` changed.
 #[allow(clippy::too_many_arguments)]
 async fn map_chatsvc_conversations(
+    log: &SessionDiagnostics,
     transport: &PersonalCookieTransport,
     store: &Store,
     conversations: &[Value],
@@ -296,7 +305,9 @@ async fn map_chatsvc_conversations(
                         (parsed, props)
                     }
                     Err(error) => {
-                        log::warn!("personal thread roster for {chat_id}: {error}");
+                        log.record_debug(format!(
+                            "warn state: personal thread roster for {chat_id}: {error}"
+                        ));
                         let fallback = rosters
                             .get(chat_id)
                             .map(|(_, cached_members, cached_props)| {
@@ -663,6 +674,7 @@ fn merge_chats(
 /// Fetches and stores messages for the chats named by `refresh`. Returns how many chats got
 /// a successful GET, which is the only pass that can bring new display names.
 async fn fetch_changed_messages(
+    log: &SessionDiagnostics,
     transport: &PersonalCookieTransport,
     store: &Store,
     events: &EventSender,
@@ -674,7 +686,10 @@ async fn fetch_changed_messages(
         let natives = match fetch_messages(transport, &chat.id).await {
             Ok(messages) => messages,
             Err(error) => {
-                log::warn!("personal messages for {}: {error}", chat.id);
+                log.record_debug(format!(
+                    "warn state: personal messages for {}: {error}",
+                    chat.id
+                ));
                 continue;
             }
         };

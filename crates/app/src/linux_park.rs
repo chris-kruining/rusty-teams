@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use app_base::diagnostics::SessionDiagnostics;
 use serde_json::json;
 use session::Transport as _;
 
@@ -129,6 +130,7 @@ pub fn spawn(
     browser: browser::Browser,
     endpoint: &str,
     on_guest_tenant: impl Fn() -> bool + Send + 'static,
+    log: SessionDiagnostics,
 ) {
     let transport = session::CdpTransport::new(endpoint);
     app_base::runtime::handle().spawn(async move {
@@ -148,7 +150,7 @@ pub fn spawn(
             let landed = match park(&browser, &transport, &clock, attempt).await {
                 Attempt::Inconclusive => continue,
                 Attempt::Landed => {
-                    log::info!("Teams tab parked");
+                    log.record_debug("info teams: Teams tab parked");
                     true
                 }
                 Attempt::Failed => {
@@ -157,9 +159,9 @@ pub fn spawn(
                 }
             };
             if !clock.keep_parking_after(landed) {
-                log::warn!(
-                    "the Teams tab did not park {MAX_PARK_FAILURES} times, parking stops for this session"
-                );
+                log.record_debug(format!(
+                    "warn teams: the Teams tab did not park {MAX_PARK_FAILURES} times, parking stops for this session"
+                ));
             }
         }
     });

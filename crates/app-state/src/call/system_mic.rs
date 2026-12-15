@@ -102,7 +102,8 @@ impl AppState {
             &mut self.system_mic.by_switch,
         );
         if let Some(command) = command {
-            crate::diagnostics::record(format!("calls: system microphone switch -> {command:?}"));
+            self.diagnostics
+                .record(format!("calls: system microphone switch -> {command:?}"));
             self.send_call_command(calling::CallCommand::Mute(command));
         }
     }
