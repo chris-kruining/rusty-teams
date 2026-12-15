@@ -127,6 +127,14 @@ impl DirectoryCache {
 }
 
 impl<R: Remote> SyncEngine<R> {
+    /// The organization the chat service lookups found for a user, when it is known.
+    pub fn known_organization(&self, user_id: &str) -> Option<String> {
+        self.remote
+            .native_cache()?
+            .known_profile(user_id)?
+            .tenant_name
+    }
+
     /// Directory search, answers are cached in memory for five minutes per query.
     pub async fn search_people(&self, query: &str) -> Result<Vec<User>> {
         let key = query.trim().to_lowercase();

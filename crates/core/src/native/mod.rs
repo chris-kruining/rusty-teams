@@ -8,10 +8,7 @@ pub use chat::{
     graph_member,
 };
 pub use message::graph_message;
-pub use source::{
-    NativeChats, external_people, is_email_address, known_profile, load_caches,
-    refresh_saved_profiles, remember_external, save_caches, user_has_address,
-};
+pub use source::{NativeCache, NativeChats, is_email_address, user_has_address};
 
 #[cfg(test)]
 mod event_tests {

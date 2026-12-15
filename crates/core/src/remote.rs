@@ -29,7 +29,7 @@ use graph::{
 };
 
 use crate::error::{Error, Result};
-use crate::native::NativeChats;
+use crate::native::{NativeCache, NativeChats};
 use crate::profile::PersonProfile;
 
 pub const CHATSVC_CHAT_WRITES: bool = true;
@@ -688,9 +688,18 @@ pub trait Remote {
     async fn cancel_scheduled(&self, _draft_id: &str) -> Result<()> {
         Err(Error::Unsupported("schedule send"))
     }
+
+    /// The roster and profile caches of the chat service lookups, when chats come from there.
+    fn native_cache(&self) -> Option<NativeCache> {
+        None
+    }
 }
 
 impl Remote for Graph {
+    fn native_cache(&self) -> Option<NativeCache> {
+        Some(NativeCache::of(self.session()))
+    }
+
     async fn me(&self) -> Result<User> {
         Ok(Graph::me(self).await?)
     }
@@ -1123,7 +1132,7 @@ impl Remote for Graph {
                 .await
             {
                 Ok(external) => {
-                    let found = crate::native::remember_external(external);
+                    let found = NativeCache::of(self.session()).remember_external(external);
                     if let Some(error) = directory_error {
                         let matched: Vec<User> = found
                             .into_iter()

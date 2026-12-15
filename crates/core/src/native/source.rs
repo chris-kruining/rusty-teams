@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chatsvc::{ChatListing, UserProfile, UserProfiles};
 use chrono::{DateTime, Utc};
@@ -20,36 +20,45 @@ use crate::remote::{ChatsPage, RemotePage};
 
 const THREADS_IN_FLIGHT: usize = 6;
 
-/// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
-static PROFILES: LazyLock<Mutex<HashMap<String, Option<UserProfile>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static EXTERNAL: LazyLock<Mutex<HashMap<String, Option<String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static TENANTS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Thread members by chat, kept while the thread's roster version stays the same.
-static ROSTERS: LazyLock<Mutex<HashMap<String, (String, Vec<NativeMember>)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Profiles that came from the store and were not fetched in this run.
-static STALE_PROFILES: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-/// Set after each sync: the next profile lookup refetches `STALE_PROFILES`, so the first sync stays fast.
-static PROFILES_REFRESH: AtomicBool = AtomicBool::new(false);
-/// Set when `ROSTERS` or `PROFILES` changed since the last save.
-static CACHES_DIRTY: AtomicBool = AtomicBool::new(false);
-/// The store is read once per process; later syncs keep the caches in memory.
-static CACHES_LOADED: Once = Once::new();
 const META_ROSTERS: &str = "native_rosters";
 const META_PROFILES: &str = "native_profiles";
+
+/// What the chat service lookups learned in one session, so one org's cache never holds another's.
+#[derive(Default)]
+struct Caches {
+    /// Profiles looked up so far; `None` when the directory does not know the id, such as a bot.
+    profiles: Mutex<HashMap<String, Option<UserProfile>>>,
+    external: Mutex<HashMap<String, Option<String>>>,
+    tenants: Mutex<HashMap<String, String>>,
+    /// Thread members by chat, kept while the thread's roster version stays the same.
+    rosters: Mutex<HashMap<String, (String, Vec<NativeMember>)>>,
+    /// Profiles that came from the store and were not fetched in this run.
+    stale_profiles: Mutex<HashSet<String>>,
+    /// Set after each sync: the next profile lookup refetches `stale_profiles`, so the first sync
+    /// stays fast.
+    profiles_refresh: AtomicBool,
+    /// Set when `rosters` or `profiles` changed since the last save.
+    dirty: AtomicBool,
+    /// The store is read once per session; later syncs keep the caches in memory.
+    loaded: OnceLock<()>,
+}
+
+/// The roster and profile caches of one session.
+#[derive(Clone)]
+pub struct NativeCache(Arc<Caches>);
 
 /// Chats, members and messages read from the Teams chat service instead of Graph.
 pub struct NativeChats<'a> {
     session: &'a Session,
+    cache: NativeCache,
 }
 
 impl<'a> NativeChats<'a> {
     pub fn new(session: &'a Session) -> Self {
-        NativeChats { session }
+        NativeChats {
+            session,
+            cache: NativeCache::of(session),
+        }
     }
 
     pub async fn first_page(&self, page_size: usize) -> Result<ChatsPage> {
@@ -109,12 +118,14 @@ impl<'a> NativeChats<'a> {
         self.learn_profiles(&user_ids).await;
         for member in &mut members {
             if member.name.is_none() {
-                member.name = profile_name(&member.user_id);
+                member.name = self.cache.profile_name(&member.user_id);
             }
         }
         let members = members
             .iter()
-            .map(|member| graph_member(member, profile_email(&member.user_id).as_deref()))
+            .map(|member| {
+                graph_member(member, self.cache.profile_email(&member.user_id).as_deref())
+            })
             .collect();
         graph_chat_from_aggregator(&chat, members)
             .ok_or_else(|| Error::Unsupported("a chat the chat service aggregator cannot describe"))
@@ -218,23 +229,28 @@ impl<'a> NativeChats<'a> {
                 })
                 .collect();
         }
-        if let Some((known, members)) = ROSTERS.lock().unwrap().get(chat_id)
+        if let Some((known, members)) = self.cache.0.rosters.lock().unwrap().get(chat_id)
             && *known == version
         {
             return members.clone();
         }
         match listing.thread(chat_id).await {
             Ok(thread) => {
-                remember_tenants(&thread);
+                self.cache.remember_tenants(&thread);
                 let members = thread_members(&thread);
-                ROSTERS
+                self.cache
+                    .0
+                    .rosters
                     .lock()
                     .unwrap()
                     .insert(chat_id.to_owned(), (version, members.clone()));
-                CACHES_DIRTY.store(true, Ordering::Relaxed);
+                self.cache.0.dirty.store(true, Ordering::Relaxed);
                 members
             }
-            Err(_) => ROSTERS
+            Err(_) => self
+                .cache
+                .0
+                .rosters
                 .lock()
                 .unwrap()
                 .get(chat_id)
@@ -244,9 +260,9 @@ impl<'a> NativeChats<'a> {
     }
 
     async fn learn_profiles(&self, user_ids: &[String]) {
-        let stale = take_stale_profiles();
+        let stale = self.cache.take_stale_profiles();
         let unknown: Vec<String> = {
-            let known = PROFILES.lock().unwrap();
+            let known = self.cache.0.profiles.lock().unwrap();
             let mut unknown: Vec<String> = user_ids
                 .iter()
                 .filter(|user_id| !known.contains_key(*user_id))
@@ -262,7 +278,7 @@ impl<'a> NativeChats<'a> {
         }
         let lookup = UserProfiles::new(self.session);
         let Ok(mut profiles) = lookup.fetch(&unknown).await else {
-            STALE_PROFILES.lock().unwrap().extend(stale);
+            self.cache.0.stale_profiles.lock().unwrap().extend(stale);
             return;
         };
         let missing: Vec<String> = unknown
@@ -274,7 +290,7 @@ impl<'a> NativeChats<'a> {
         if !missing.is_empty() {
             match lookup.fetch_federated(&missing).await {
                 Ok(federated) => {
-                    let mut external = EXTERNAL.lock().unwrap();
+                    let mut external = self.cache.0.external.lock().unwrap();
                     for profile in &federated {
                         external.insert(profile.user_id.clone(), profile.tenant_name.clone());
                     }
@@ -283,13 +299,13 @@ impl<'a> NativeChats<'a> {
                 Err(_) => federated_failed = true,
             }
         }
-        let mut known = PROFILES.lock().unwrap();
+        let mut known = self.cache.0.profiles.lock().unwrap();
         if federated_failed {
             // Treat them as unknown for now (hides bots, stops re-asking every lookup), ask again after the next sync.
             for user_id in &missing {
                 known.entry(user_id.clone()).or_insert(None);
             }
-            STALE_PROFILES.lock().unwrap().extend(missing);
+            self.cache.0.stale_profiles.lock().unwrap().extend(missing);
         } else {
             for user_id in unknown {
                 known.insert(user_id, None);
@@ -298,12 +314,12 @@ impl<'a> NativeChats<'a> {
         for profile in profiles {
             known.insert(profile.user_id.clone(), Some(profile));
         }
-        CACHES_DIRTY.store(true, Ordering::Relaxed);
+        self.cache.0.dirty.store(true, Ordering::Relaxed);
     }
 
     /// `drop_unknown` leaves out ids the directory does not know, which in a 1:1 is a bot.
     fn named(&self, members: Vec<NativeMember>, drop_unknown: bool) -> Vec<Value> {
-        let known = PROFILES.lock().unwrap();
+        let known = self.cache.0.profiles.lock().unwrap();
         members
             .into_iter()
             .filter(|member| !drop_unknown || !matches!(known.get(&member.user_id), Some(None)))
@@ -325,90 +341,150 @@ impl<'a> NativeChats<'a> {
     }
 }
 
-/// Directory people for profiles found outside the own organization, remembered as external.
-pub fn remember_external(profiles: Vec<UserProfile>) -> Vec<graph::User> {
-    let mut external = EXTERNAL.lock().unwrap();
-    let mut known = PROFILES.lock().unwrap();
-    profiles
-        .into_iter()
-        .map(|profile| {
-            external.insert(profile.user_id.clone(), profile.tenant_name.clone());
-            let user = graph::User {
-                id: profile.user_id.clone(),
-                display_name: profile.display_name.clone(),
-                mail: profile.email.clone(),
-                user_principal_name: profile.user_principal_name.clone(),
-                job_title: profile.job_title.clone(),
-                department: profile.department.clone(),
-            };
-            known.insert(profile.user_id.clone(), Some(profile));
-            CACHES_DIRTY.store(true, Ordering::Relaxed);
-            user
-        })
-        .collect()
-}
-
-/// Fills the roster and profile caches from the store, once per process; unreadable data is ignored.
-pub fn load_caches(store: &Store) {
-    CACHES_LOADED.call_once(|| read_caches(store));
-}
-
-fn read_caches(store: &Store) {
-    fn saved<V: serde::de::DeserializeOwned>(store: &Store, key: &str) -> Option<V> {
-        let json = store.meta(key).ok().flatten()?;
-        serde_json::from_str(&json).ok()
+impl NativeCache {
+    /// The session's cache: shared by its clones, its own for every tenant.
+    pub fn of(session: &Session) -> NativeCache {
+        NativeCache(session.extension())
     }
-    if let Some(rosters) = saved(store, META_ROSTERS) {
-        merge_missing(&mut ROSTERS.lock().unwrap(), rosters);
+
+    /// Directory people for profiles found outside the own organization, remembered as external.
+    pub fn remember_external(&self, profiles: Vec<UserProfile>) -> Vec<graph::User> {
+        let mut external = self.0.external.lock().unwrap();
+        let mut known = self.0.profiles.lock().unwrap();
+        profiles
+            .into_iter()
+            .map(|profile| {
+                external.insert(profile.user_id.clone(), profile.tenant_name.clone());
+                let user = graph::User {
+                    id: profile.user_id.clone(),
+                    display_name: profile.display_name.clone(),
+                    mail: profile.email.clone(),
+                    user_principal_name: profile.user_principal_name.clone(),
+                    job_title: profile.job_title.clone(),
+                    department: profile.department.clone(),
+                };
+                known.insert(profile.user_id.clone(), Some(profile));
+                self.0.dirty.store(true, Ordering::Relaxed);
+                user
+            })
+            .collect()
     }
-    if let Some(profiles) = saved::<HashMap<String, Option<UserProfile>>>(store, META_PROFILES) {
-        let mut known = PROFILES.lock().unwrap();
-        let added: Vec<String> = profiles
-            .keys()
-            .filter(|id| !known.contains_key(*id))
+
+    /// Fills the roster and profile caches from the store, once per session; unreadable data is
+    /// ignored.
+    pub fn load(&self, store: &Store) {
+        self.0.loaded.get_or_init(|| self.read(store));
+    }
+
+    fn read(&self, store: &Store) {
+        fn saved<V: serde::de::DeserializeOwned>(store: &Store, key: &str) -> Option<V> {
+            let json = store.meta(key).ok().flatten()?;
+            serde_json::from_str(&json).ok()
+        }
+        if let Some(rosters) = saved(store, META_ROSTERS) {
+            merge_missing(&mut self.0.rosters.lock().unwrap(), rosters);
+        }
+        if let Some(profiles) = saved::<HashMap<String, Option<UserProfile>>>(store, META_PROFILES)
+        {
+            let mut known = self.0.profiles.lock().unwrap();
+            let added: Vec<String> = profiles
+                .keys()
+                .filter(|id| !known.contains_key(*id))
+                .cloned()
+                .collect();
+            merge_missing(&mut known, profiles);
+            self.0.stale_profiles.lock().unwrap().extend(added);
+        }
+    }
+
+    /// Asks the next profile lookup to refetch the profiles loaded from the store.
+    pub fn refresh_saved_profiles(&self) {
+        self.0.profiles_refresh.store(true, Ordering::Relaxed);
+    }
+
+    fn take_stale_profiles(&self) -> Vec<String> {
+        if self.0.profiles_refresh.swap(false, Ordering::Relaxed) {
+            self.0.stale_profiles.lock().unwrap().drain().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Writes the roster and profile caches to the store if they changed since the last save.
+    pub fn save(&self, store: &Store) {
+        if !self.0.dirty.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let rosters = serde_json::to_string(&*self.0.rosters.lock().unwrap());
+        let profiles = serde_json::to_string(&*self.0.profiles.lock().unwrap());
+        for (key, json) in [(META_ROSTERS, rosters), (META_PROFILES, profiles)] {
+            let saved = json.map_err(|error| error.to_string()).and_then(|json| {
+                store
+                    .set_meta(key, &json)
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(error) = saved {
+                log::warn!("cannot save {key}: {error}");
+                self.0.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn remember_tenants(&self, thread: &Value) {
+        let mut tenants = self.0.tenants.lock().unwrap();
+        for member in thread["members"].as_array().into_iter().flatten() {
+            if let (Some(user_id), Some(tenant)) = (
+                member["id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix(ORGID_PREFIX)),
+                member["tenantId"]
+                    .as_str()
+                    .filter(|tenant| !tenant.is_empty()),
+            ) {
+                tenants.insert(user_id.to_owned(), tenant.to_owned());
+            }
+        }
+    }
+
+    /// People of other organizations the lookups met, with their organization's name when known.
+    /// A chat member whose tenant is not `home_tenant` counts too.
+    pub fn external_people(&self, home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
+        let mut people: HashMap<String, Option<String>> = self.0.external.lock().unwrap().clone();
+        if let Some(home_tenant) = home_tenant {
+            for (user_id, tenant) in self.0.tenants.lock().unwrap().iter() {
+                if tenant != home_tenant {
+                    people.entry(user_id.clone()).or_default();
+                }
+            }
+        }
+        people.into_iter().collect()
+    }
+
+    /// What the directory lookups learned about a user, for callers outside the chat path.
+    pub fn known_profile(&self, user_id: &str) -> Option<UserProfile> {
+        self.0
+            .profiles
+            .lock()
+            .unwrap()
+            .get(user_id)
             .cloned()
-            .collect();
-        merge_missing(&mut known, profiles);
-        STALE_PROFILES.lock().unwrap().extend(added);
+            .flatten()
     }
-}
 
-/// Asks the next profile lookup to refetch the profiles loaded from the store.
-pub fn refresh_saved_profiles() {
-    PROFILES_REFRESH.store(true, Ordering::Relaxed);
-}
+    fn profile_name(&self, user_id: &str) -> Option<String> {
+        self.known_profile(user_id)
+            .and_then(|profile| profile.display_name)
+    }
 
-fn take_stale_profiles() -> Vec<String> {
-    if PROFILES_REFRESH.swap(false, Ordering::Relaxed) {
-        STALE_PROFILES.lock().unwrap().drain().collect()
-    } else {
-        Vec::new()
+    fn profile_email(&self, user_id: &str) -> Option<String> {
+        self.known_profile(user_id)
+            .and_then(|profile| profile.email)
     }
 }
 
 fn merge_missing<V>(known: &mut HashMap<String, V>, saved: HashMap<String, V>) {
     for (key, value) in saved {
         known.entry(key).or_insert(value);
-    }
-}
-
-/// Writes the roster and profile caches to the store if they changed since the last save.
-pub fn save_caches(store: &Store) {
-    if !CACHES_DIRTY.swap(false, Ordering::Relaxed) {
-        return;
-    }
-    let rosters = serde_json::to_string(&*ROSTERS.lock().unwrap());
-    let profiles = serde_json::to_string(&*PROFILES.lock().unwrap());
-    for (key, json) in [(META_ROSTERS, rosters), (META_PROFILES, profiles)] {
-        let saved = json.map_err(|error| error.to_string()).and_then(|json| {
-            store
-                .set_meta(key, &json)
-                .map_err(|error| error.to_string())
-        });
-        if let Err(error) = saved {
-            log::warn!("cannot save {key}: {error}");
-            CACHES_DIRTY.store(true, Ordering::Relaxed);
-        }
     }
 }
 
@@ -431,58 +507,16 @@ pub fn is_email_address(query: &str) -> bool {
     })
 }
 
-fn remember_tenants(thread: &Value) {
-    let mut tenants = TENANTS.lock().unwrap();
-    for member in thread["members"].as_array().into_iter().flatten() {
-        if let (Some(user_id), Some(tenant)) = (
-            member["id"]
-                .as_str()
-                .and_then(|id| id.strip_prefix(ORGID_PREFIX)),
-            member["tenantId"]
-                .as_str()
-                .filter(|tenant| !tenant.is_empty()),
-        ) {
-            tenants.insert(user_id.to_owned(), tenant.to_owned());
-        }
-    }
-}
-
-/// People of other organizations the lookups met, with their organization's name when known.
-/// A chat member whose tenant is not `home_tenant` counts too.
-pub fn external_people(home_tenant: Option<&str>) -> Vec<(String, Option<String>)> {
-    let mut people: HashMap<String, Option<String>> = EXTERNAL.lock().unwrap().clone();
-    if let Some(home_tenant) = home_tenant {
-        for (user_id, tenant) in TENANTS.lock().unwrap().iter() {
-            if tenant != home_tenant {
-                people.entry(user_id.clone()).or_default();
-            }
-        }
-    }
-    people.into_iter().collect()
-}
-
-/// What the directory lookups learned about a user, for callers outside the chat path.
-pub fn known_profile(user_id: &str) -> Option<UserProfile> {
-    PROFILES.lock().unwrap().get(user_id).cloned().flatten()
-}
-
-fn profile_name(user_id: &str) -> Option<String> {
-    known_profile(user_id).and_then(|profile| profile.display_name)
-}
-
-fn profile_email(user_id: &str) -> Option<String> {
-    known_profile(user_id).and_then(|profile| profile.email)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_chat_member_of_another_tenant_is_external() {
-        super::remember_tenants(&serde_json::json!({"members": [
+        let cache = super::NativeCache(std::sync::Arc::default());
+        cache.remember_tenants(&serde_json::json!({"members": [
             {"id": "8:orgid:tenant-test-home", "tenantId": "home"},
             {"id": "8:orgid:tenant-test-guest", "tenantId": "other"},
         ]}));
-        let people = super::external_people(Some("home"));
+        let people = cache.external_people(Some("home"));
         assert!(
             people
                 .iter()
@@ -520,7 +554,8 @@ mod tests {
     #[test]
     fn saved_rosters_and_profiles_come_back_and_garbage_is_ignored() {
         let store = store::Store::open_in_memory().unwrap();
-        super::ROSTERS.lock().unwrap().insert(
+        let cache = super::NativeCache(std::sync::Arc::default());
+        cache.0.rosters.lock().unwrap().insert(
             "19:cache-test@thread.v2".into(),
             (
                 "7".into(),
@@ -531,52 +566,66 @@ mod tests {
                 }],
             ),
         );
-        super::PROFILES
+        cache
+            .0
+            .profiles
             .lock()
             .unwrap()
             .insert("cache-test-bot".into(), None);
-        super::CACHES_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
-        super::save_caches(&store);
-        super::ROSTERS
+        cache
+            .0
+            .dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        cache.save(&store);
+        cache
+            .0
+            .rosters
             .lock()
             .unwrap()
             .remove("19:cache-test@thread.v2");
-        super::PROFILES.lock().unwrap().remove("cache-test-bot");
-        super::read_caches(&store);
-        super::refresh_saved_profiles();
+        cache.0.profiles.lock().unwrap().remove("cache-test-bot");
+        cache.read(&store);
+        cache.refresh_saved_profiles();
         assert!(
-            super::take_stale_profiles()
+            cache
+                .take_stale_profiles()
                 .iter()
                 .any(|id| id == "cache-test-bot")
         );
-        assert!(super::take_stale_profiles().is_empty());
-        let rosters = super::ROSTERS.lock().unwrap();
+        assert!(cache.take_stale_profiles().is_empty());
+        let rosters = cache.0.rosters.lock().unwrap();
         let (version, members) = &rosters["19:cache-test@thread.v2"];
         assert_eq!(
             (version.as_str(), members[0].user_id.as_str()),
             ("7", "cache-test-user")
         );
-        assert_eq!(super::PROFILES.lock().unwrap()["cache-test-bot"], None);
+        assert_eq!(cache.0.profiles.lock().unwrap()["cache-test-bot"], None);
         drop(rosters);
-        super::ROSTERS
+        cache
+            .0
+            .rosters
             .lock()
             .unwrap()
             .get_mut("19:cache-test@thread.v2")
             .unwrap()
             .0 = "8".into();
-        super::read_caches(&store);
+        cache.read(&store);
         assert_eq!(
-            super::ROSTERS.lock().unwrap()["19:cache-test@thread.v2"].0,
+            cache.0.rosters.lock().unwrap()["19:cache-test@thread.v2"].0,
             "8"
         );
         store.set_meta(super::META_ROSTERS, "not json").unwrap();
-        super::ROSTERS
+        cache
+            .0
+            .rosters
             .lock()
             .unwrap()
             .remove("19:cache-test@thread.v2");
-        super::read_caches(&store);
+        cache.read(&store);
         assert!(
-            !super::ROSTERS
+            !cache
+                .0
+                .rosters
                 .lock()
                 .unwrap()
                 .contains_key("19:cache-test@thread.v2")
