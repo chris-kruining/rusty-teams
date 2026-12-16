@@ -21,6 +21,7 @@ const INPUT_COMMAND: &str = "input ";
 const ECHO_COMMAND: &str = "echo";
 const HOLD_COMMAND: &str = "hold";
 const RESUME_COMMAND: &str = "resume";
+const ACCOUNT_COMMAND: &str = "account ";
 const DEFAULT_DEVICE: &str = "default";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub enum RemoteCommand {
     Input(String),
     EchoCall,
     Hold(bool),
+    /// `--account`: opens and shows that account in the running app.
+    OpenAccount(String),
 }
 
 impl RemoteCommand {
@@ -58,6 +61,7 @@ impl RemoteCommand {
             RemoteCommand::EchoCall => ECHO_COMMAND.to_owned(),
             RemoteCommand::Hold(true) => HOLD_COMMAND.to_owned(),
             RemoteCommand::Hold(false) => RESUME_COMMAND.to_owned(),
+            RemoteCommand::OpenAccount(name) => format!("{ACCOUNT_COMMAND}{name}"),
         }
     }
 
@@ -76,6 +80,9 @@ impl RemoteCommand {
             HOLD_COMMAND => return Some(RemoteCommand::Hold(true)),
             RESUME_COMMAND => return Some(RemoteCommand::Hold(false)),
             _ => {}
+        }
+        if let Some(name) = text.strip_prefix(ACCOUNT_COMMAND).map(str::trim) {
+            return (!name.is_empty()).then(|| RemoteCommand::OpenAccount(name.to_owned()));
         }
         if let Some(name) = text.strip_prefix(INPUT_COMMAND).map(str::trim) {
             return (!name.is_empty()).then(|| RemoteCommand::Input(name.to_owned()));
@@ -115,7 +122,7 @@ impl AppState {
             Some(RemoteCommand::Stats(path)) => {
                 let _ = std::fs::write(path, self.call_stats().to_string());
             }
-            None => {}
+            Some(RemoteCommand::OpenAccount(_)) | None => {}
         }
     }
 
@@ -209,10 +216,12 @@ mod tests {
             RemoteCommand::EchoCall,
             RemoteCommand::Hold(true),
             RemoteCommand::Hold(false),
+            RemoteCommand::OpenAccount("work".to_owned()),
         ] {
             assert_eq!(RemoteCommand::decode(&command.encode()), Some(command));
         }
         assert_eq!(RemoteCommand::decode("join  "), None);
+        assert_eq!(RemoteCommand::decode("account "), None);
         assert_eq!(RemoteCommand::decode("reboot"), None);
     }
 }
