@@ -37,18 +37,10 @@ impl StartupSettings {
 }
 
 pub fn launch_command(executable: &Path) -> String {
-    command_with(executable, &store::account::process().arguments())
+    append_autostart_args(format!("\"{}\"", executable.display()))
 }
 
-fn command_with(executable: &Path, account: &[String]) -> String {
-    append_autostart_args(format!("\"{}\"", executable.display()), account)
-}
-
-fn append_autostart_args(mut command: String, account: &[String]) -> String {
-    for argument in account {
-        command.push(' ');
-        command.push_str(argument);
-    }
+fn append_autostart_args(mut command: String) -> String {
     command.push(' ');
     command.push_str(AUTOSTART_FLAG);
     command
@@ -112,10 +104,7 @@ fn login_entry(name: &str, executable: std::path::PathBuf) -> io::Result<String>
 
 #[cfg(target_os = "linux")]
 fn appimage_entry(name: &str, image: &Path) -> io::Result<String> {
-    let command = append_autostart_args(
-        appimage_exec(image)?,
-        &store::account::process().arguments(),
-    );
+    let command = append_autostart_args(appimage_exec(image)?);
     Ok(desktop_entry_with_command(name, &command))
 }
 
@@ -126,11 +115,11 @@ pub fn launched_by_autostart(arguments: impl IntoIterator<Item = String>) -> boo
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn entry_path() -> Option<std::path::PathBuf> {
+fn entry_path(account: Option<&str>) -> Option<std::path::PathBuf> {
     directories::BaseDirs::new().map(|base| {
         base.config_dir()
             .join("autostart")
-            .join(entry_file_name(store::account::process().name()))
+            .join(entry_file_name(account))
     })
 }
 
@@ -146,12 +135,11 @@ fn entry(name: &str) -> io::Result<String> {
 
 /// macOS reads no XDG autostart folder: a login item is a LaunchAgent that runs at login.
 #[cfg(target_os = "macos")]
-fn entry_path() -> Option<std::path::PathBuf> {
+fn entry_path(account: Option<&str>) -> Option<std::path::PathBuf> {
     directories::BaseDirs::new().map(|base| {
-        base.home_dir().join("Library/LaunchAgents").join(format!(
-            "{}.plist",
-            launch_agent_label(store::account::process().name())
-        ))
+        base.home_dir()
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", launch_agent_label(account)))
     })
 }
 
@@ -163,12 +151,7 @@ fn launch_agent_label(account: Option<&str>) -> String {
 #[cfg(target_os = "macos")]
 fn entry(_name: &str) -> io::Result<String> {
     let executable = installed_executable()?;
-    let account = store::account::process();
-    Ok(launch_agent(
-        &launch_agent_label(account.name()),
-        &executable,
-        &account.arguments(),
-    ))
+    Ok(launch_agent(&launch_agent_label(None), &executable))
 }
 
 /// The running app, unless macOS runs it from a translocated copy.
@@ -190,8 +173,8 @@ fn is_translocated(executable: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn launch_agent(label: &str, executable: &Path, account: &[String]) -> String {
-    let arguments = program_arguments(executable, account);
+fn launch_agent(label: &str, executable: &Path) -> String {
+    let arguments = program_arguments(executable);
     let label = xml_escape(label);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -219,11 +202,10 @@ fn launch_agent(label: &str, executable: &Path, account: &[String]) -> String {
     )
 }
 
-/// One `<string>` line per argument: the app, its account and the autostart flag.
+/// One `<string>` line per argument: the app and the autostart flag.
 #[cfg(any(target_os = "macos", test))]
-fn program_arguments(executable: &Path, account: &[String]) -> String {
+fn program_arguments(executable: &Path) -> String {
     std::iter::once(executable.display().to_string())
-        .chain(account.iter().cloned())
         .chain(std::iter::once(AUTOSTART_FLAG.to_owned()))
         .map(|argument| format!("        <string>{}</string>\n", xml_escape(&argument)))
         .collect()
@@ -236,20 +218,43 @@ fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Removes the own entries of accounts that ran as their own app (ADR 0030); the app's entry
+/// opens them now. When one was there and the app has none, the app gets one.
+pub fn move_account_entries<'a>(names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    let mut moved = false;
+    for name in names {
+        moved |= remove_account_entry(name)?;
+    }
+    if moved && !is_enabled(&crate::app_name()) {
+        set_enabled(&crate::app_name(), true)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_account_entry(name: &str) -> io::Result<bool> {
+    let path = entry_path(Some(name)).ok_or_else(|| io::Error::other("no config directory"))?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn is_enabled(_name: &str) -> bool {
-    entry_path().is_some_and(|path| path.is_file())
+    entry_path(None).is_some_and(|path| path.is_file())
 }
 
 /// Turning the item off under System Settings > General > Login Items keeps the plist.
 #[cfg(target_os = "macos")]
 pub fn is_enabled(_name: &str) -> bool {
-    entry_path().is_some_and(|path| path.is_file() && !needs_approval(&path))
+    entry_path(None).is_some_and(|path| path.is_file() && !needs_approval(&path))
 }
 
 #[cfg(not(windows))]
 pub fn set_enabled(name: &str, enabled: bool) -> io::Result<()> {
-    let path = entry_path().ok_or_else(|| io::Error::other("no config directory"))?;
+    let path = entry_path(None).ok_or_else(|| io::Error::other("no config directory"))?;
     if !enabled {
         return match std::fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -343,6 +348,21 @@ pub fn is_enabled(name: &str) -> bool {
     }
 }
 
+/// The Run value an account wrote while it ran as its own app.
+#[cfg(any(windows, test))]
+fn account_entry_name(name: &str) -> String {
+    format!("{} ({name})", crate::APP_NAME)
+}
+
+#[cfg(windows)]
+fn remove_account_entry(name: &str) -> io::Result<bool> {
+    if !is_enabled(&account_entry_name(name)) {
+        return Ok(false);
+    }
+    set_enabled(&account_entry_name(name), false)?;
+    Ok(true)
+}
+
 #[cfg(windows)]
 pub fn set_enabled(name: &str, enabled: bool) -> io::Result<()> {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
@@ -385,7 +405,7 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        AUTOSTART_FLAG, StartupSettings, command_with, desktop_entry, entry_file_name,
+        AUTOSTART_FLAG, StartupSettings, account_entry_name, desktop_entry, entry_file_name,
         is_translocated, launch_agent, launch_agent_label, launch_command, launched_by_autostart,
         stable_executable,
     };
@@ -426,12 +446,8 @@ mod tests {
     }
 
     #[test]
-    fn an_account_starts_itself_and_has_its_own_entry() {
-        let account = ["--account".to_owned(), "work".to_owned()];
-        assert_eq!(
-            command_with(Path::new("/opt/teams"), &account),
-            format!("\"/opt/teams\" --account work {AUTOSTART_FLAG}")
-        );
+    fn the_entries_an_account_wrote_as_its_own_app_are_found_by_its_name() {
+        assert_eq!(account_entry_name("work"), "Rusty Teams (work)");
         assert_eq!(entry_file_name(None), "rusty-teams.desktop");
         assert_eq!(entry_file_name(Some("work")), "rusty-teams-work.desktop");
     }
@@ -522,13 +538,10 @@ mod tests {
         let agent = launch_agent(
             "app.rusty-teams.teams-work",
             Path::new("/Applications/R&D/Rusty Teams.app/Contents/MacOS/teams"),
-            &["--account".to_owned(), "work".to_owned()],
         );
         assert!(agent.contains("<string>app.rusty-teams.teams-work</string>"));
         let arguments = [
             "/Applications/R&amp;D/Rusty Teams.app/Contents/MacOS/teams",
-            "--account",
-            "work",
             AUTOSTART_FLAG,
         ]
         .map(|argument| format!("        <string>{argument}</string>\n"))
