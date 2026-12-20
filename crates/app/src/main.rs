@@ -366,6 +366,9 @@ fn main() {
         .collect();
     let shown_index = list.shown_index().min(sessions.len().saturating_sub(1));
     let store = sessions[0].0.store.clone();
+    for (session, _) in &sessions[1..] {
+        session.store.take_app_settings_from(store.clone());
+    }
     let stored_diag = store
         .meta(diagnostics::DIAGNOSTICS_SETTING_KEY)
         .ok()

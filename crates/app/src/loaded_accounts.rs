@@ -223,6 +223,11 @@ impl LoadedAccounts {
         }
         let mut session =
             AccountSession::open(account, &opener.arguments, self.on_exit.presence.clone());
+        if let Some(first) = self.homes(cx).first() {
+            session
+                .store
+                .take_app_settings_from(first.read(cx).store.clone());
+        }
         session.start(&opener.arguments, &opener.user_input);
         if self.list.add(&slot) {
             self.save_list();
@@ -631,6 +636,20 @@ mod tests {
             assert_eq!(
                 shown.read(cx).own_email,
                 crate::demo::account_email("loaded-accounts-added")
+            );
+            shown
+                .read(cx)
+                .store
+                .set_meta("appearance.settings", "dark")
+                .unwrap();
+            assert_eq!(
+                first
+                    .read(cx)
+                    .store
+                    .meta("appearance.settings")
+                    .unwrap()
+                    .as_deref(),
+                Some("dark")
             );
         });
         let saved = Accounts::load(&path).unwrap();
